@@ -8003,11 +8003,21 @@ struct Model::Impl {
     // every window ring (the DSpark blocks' included), the compressors' partial groups and each KV source's compressed
     // KV and index keys up to it (rows 0 .. pos / ratio, the groups its position completed; one the prompt has not
     // completed yet lives in the compressor's partial group).  A tensor parallel group's members hold the same state,
-    // so one member's ring is saved and written back into all of them.  Text only: a conversation that holds pictures
-    // is not a slot (the Engram history's rows are the tokens' again, no -1 among them).
+    // so one member's ring is saved and written back into all of them.  A picture's Engram id is -1 (no n-gram spans
+    // it).  That id is kept in the slot when one is there; a load rebuilds the ids from the tokens only when none is.
     static constexpr uint64_t kSlotMagic = 0x31544f4c53345344ull;   // "DS4SLOT1" (little endian)
+    static constexpr uint64_t kSlotCtok = 0x314b4f5443345344ull;    // "DS4CTOK1": the Engram ids, present when a picture's is -1
 
     int64_t src_rows(const Src& s, int64_t at = -1) const { return (at < 0 ? pos : at) / std::max(1, s.ratio); }
+
+    // a picture's Engram id (-1) sits in ctoks; the slot keeps those ids so a load does not rebuild them from the
+    // image token
+    bool ctok_kept(int64_t ep) const {
+        if (ep <= 0 || (int64_t) ctoks.size() < ep) return false;
+        for (int64_t i = 0; i < ep; ++i)
+            if (ctoks[(size_t) i] < 0) return true;
+        return false;
+    }
 
     // the slot's bytes: the header, the tokens, every layer's ring and partial group, every source's rows, the end
     size_t slot_bytes(int64_t at = -1) const {
@@ -8016,6 +8026,7 @@ struct Model::Impl {
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s, ep) * (ckv_rb() + ik_rb());
         n += 8 + slot_checks(ep).size() * check_bytes();   // (the checkpoints: what the slot can be taken back at)
+        if (ctok_kept(ep)) n += 8 + (size_t) ep * 4;       // (DS4CTOK1 and the Engram ids)
         return n + 8;
     }
 
@@ -8047,9 +8058,14 @@ struct Model::Impl {
             err = "the state's tokens do not match its position";
             return 0;
         }
-        if (!imgs.empty()) {
-            err = "it holds pictures";
-            return 0;
+        if (img_tok >= 0) {
+            for (int64_t i = 0; i < ep; ++i) {
+                if (toks[(size_t) i] != img_tok) continue;
+                if ((int64_t) ctoks.size() <= i || ctoks[(size_t) i] != -1) {
+                    err = "a picture's n-gram id was not kept";
+                    return 0;
+                }
+            }
         }
         const std::string id = slot_identity();
         out.assign(slot_bytes(at), 0);
@@ -8134,6 +8150,10 @@ struct Model::Impl {
                     }
                 }
             }
+        }
+        if (ctok_kept(ep)) {
+            put(&kSlotCtok, 8);
+            put(ctoks.data(), (size_t) ep * 4);
         }
         if (off + 8 != out.size()) {
             err = "the state's size does not add up";
@@ -8338,15 +8358,30 @@ struct Model::Impl {
         }
         std::memcpy(&end, data + off, 8);
         off += 8;
+        std::vector<int32_t> ctok_in;
+        if (end == kSlotCtok) {
+            if (!room((size_t) n_pos * 4 + 8)) {
+                err = "the slot is cut short";
+                return false;
+            }
+            ctok_in.resize((size_t) n_pos);
+            std::memcpy(ctok_in.data(), data + off, (size_t) n_pos * 4);
+            off += (size_t) n_pos * 4;
+            std::memcpy(&end, data + off, 8);
+            off += 8;
+        }
         if (end != kSlotMagic) {
             err = "the slot does not end where it should";
             return false;
         }
         pos = n_pos;
         toks.swap(toks_in);
-        ctoks.resize((size_t) pos);
-        for (size_t i = 0; i < (size_t) pos; ++i)
-            ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
+        if (ctok_in.empty()) {
+            ctoks.resize((size_t) pos);
+            for (size_t i = 0; i < (size_t) pos; ++i)
+                ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
+        } else
+            ctoks.swap(ctok_in);
         for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
                                                                // this one replaced)
         mk = std::move(got_mk);
@@ -13800,6 +13835,7 @@ struct Model::Impl {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
+        slot_held = false;   // (the state grows now: a slot of it from before this run is not the conversation)
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         if (!borrow_begin(per, err)) return false;
         struct Lent {   // (every way out: the room handed back once the devices are done with it)
